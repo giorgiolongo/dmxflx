@@ -28,7 +28,7 @@ from dmxflx.driver import (
     default_backend_for_system,
     parse_channel_assignments,
 )
-from dmxflx.tray import TrayController, _make_circle_rgba_bitmap
+from dmxflx.tray import TrayController, _make_circle_rgba_bitmap, _make_dmx_badge_png
 
 
 class TestFLX10HIDProtocol(unittest.TestCase):
@@ -208,9 +208,16 @@ class TestTrayHelpers(unittest.TestCase):
         )
         lines = ctrl.format_lines(st)
         self.assertEqual(lines["state"], "streaming")
+        self.assertIn("Streaming", lines["status"])
         self.assertIn("Connected (40 fps)", lines["flx"])
         self.assertIn("40 pkt/s", lines["artnet"])
         self.assertIn("1:255 2:128", lines["channels"])
+
+        png_bytes, pt_w, pt_h = _make_dmx_badge_png()
+        self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+        ihdr_w, ihdr_h = struct.unpack(">II", png_bytes[16:24])
+        self.assertEqual((ihdr_w, ihdr_h), (52, 24))
+        self.assertEqual((pt_w, pt_h), (26.0, 12.0))
 
         bgra, mask = _make_circle_rgba_bitmap((34, 197, 94), size=16)
         self.assertEqual(len(bgra), 16 * 16 * 4)

@@ -32,13 +32,12 @@ AlphaTheta DDJ-FLX10 (VID 0x2B73, PID 0x0041, HID IF 5 / EP 0x05 OUT)
 
 ## Menu Bar (macOS) & System Tray (Windows)
 
-Run `dmxflx` completely in the background with **no Terminal / Console window** and an instant live status indicator:
+Run `dmxflx` completely in the background with **no Terminal / Console window**:
 
-- **🟢 Green (`🟢 DMX` on macOS / green dot in Windows tray):** DDJ-FLX10 connected **and** receiving Art-Net DMX traffic.
-- **🟡 Yellow (`🟡 DMX` on macOS / amber dot in Windows tray):** DDJ-FLX10 connected and ready, waiting for QLC+ / TouchDesigner.
-- **🔴 Red (`🔴 DMX` on macOS / red dot in Windows tray):** DDJ-FLX10 not detected (auto-reconnecting in the background).
+- **macOS:** compact monochrome **`DMX`** badge in the top menu bar (adapts automatically to Light & Dark Mode). Click it to open the popup and inspect the live status (**🟢 Streaming**, **🟡 Ready**, or **🔴 Disconnected**).
+- **Windows:** compact live status dot in the bottom-right system tray (**🟢 green** streaming, **🟡 amber** ready, **🔴 red** disconnected).
 
-Click the icon to see live **FPS**, **Art-Net pkt/s**, **active DMX channels**, switch between **Local (`127.0.0.1`)** and **Network (`0.0.0.0`)**, toggle **Any Universe / Universe 0**, trigger an instant **Blackout**, or **Quit**. Preferences are saved automatically.
+From the popup menu you can view live **FPS**, **Art-Net pkt/s**, and **active DMX channels**, switch between **Local (`127.0.0.1`)** and **Network (`0.0.0.0`)**, toggle **Any Universe / Universe 0**, trigger an instant **Blackout**, or **Quit**. Preferences are saved automatically.
 
 ---
 

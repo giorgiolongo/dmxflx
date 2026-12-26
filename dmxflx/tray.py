@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Zero-dependency Menu Bar (macOS) and System Tray (Windows) app for dmxflx.
 
-- macOS: native NSStatusBar menu bar indicator via AppKit / libobjc ctypes
-  (no Dock icon, no Terminal window, zero external packages).
+- macOS: native NSStatusBar menu bar icon (compact monochrome "DMX" badge,
+  no Dock icon, no Terminal window, zero external packages); live status is
+  revealed inside the dropdown menu when clicked.
 - Windows: native Shell_NotifyIconW tray icon in the bottom-right notification
   area via Win32 ctypes (runs console-less with `pyw` / `dmxflx-tray.exe`,
   zero external packages).
 
-Status colors:
+Live status states (shown in the popup menu on macOS and tray icon/menu on Windows):
   - Green  (streaming): FLX10 connected + Art-Net DMX traffic active
   - Yellow (ready)    : FLX10 connected, waiting for Art-Net input
   - Red    (offline)  : FLX10 not detected (auto-reconnecting in background)
@@ -22,8 +23,11 @@ import math
 import os
 import platform
 import signal
+import struct
 import sys
 import threading
+import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +81,7 @@ class TrayController:
         self._bridge: ArtNetFLX10Bridge | None = None
         self._prev_rx = 0
         self._prev_tx = 0
+        self._prev_ts = time.monotonic()
         self.rx_rate = 0
         self.tx_rate = 0
 
@@ -89,6 +94,7 @@ class TrayController:
             self._bridge.stop()
         self._prev_rx = 0
         self._prev_tx = 0
+        self._prev_ts = time.monotonic()
         self.rx_rate = 0
         self.tx_rate = 0
         self._bridge = ArtNetFLX10Bridge(
@@ -149,13 +155,23 @@ class TrayController:
                 dry_run=self.dry_run,
             )
         st = bridge.get_status()
-        self.rx_rate = max(0, st.rx_packets - self._prev_rx)
-        self.tx_rate = max(0, st.tx_frames - self._prev_tx)
-        self._prev_rx = st.rx_packets
-        self._prev_tx = st.tx_frames
+        now = time.monotonic()
+        dt = now - self._prev_ts
+        if dt >= 0.5:
+            self.rx_rate = max(0, int(round((st.rx_packets - self._prev_rx) / dt)))
+            self.tx_rate = max(0, int(round((st.tx_frames - self._prev_tx) / dt)))
+            self._prev_rx = st.rx_packets
+            self._prev_tx = st.tx_frames
+            self._prev_ts = now
         return st
 
     def format_lines(self, st: BridgeStatus) -> dict[str, str]:
+        status_badge = {
+            "streaming": "\U0001F7E2 Streaming (Active)",
+            "ready": "\U0001F7E1 Ready (Waiting for Art-Net)",
+            "disconnected": "\U0001F534 Disconnected (Waiting for FLX10)",
+        }[st.state]
+
         if st.dry_run:
             flx_line = f"FLX10: Dry-Run ({self.tx_rate} fps)"
         elif st.connected:
@@ -190,6 +206,7 @@ class TrayController:
         tooltip = f"dmxflx — {flx_line} | {art_line}"
         return {
             "state": st.state,
+            "status": f"Status: {status_badge}",
             "flx": flx_line,
             "artnet": art_line,
             "channels": ch_line,
@@ -197,6 +214,109 @@ class TrayController:
             "universe": uni_label,
             "tooltip": tooltip,
         }
+
+
+def _encode_rgba_png(width: int, height: int, rgba: bytes) -> bytes:
+    """Encode an RGBA pixel buffer as a minimal standard PNG without external libraries."""
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    raw_rows = bytearray()
+    stride = width * 4
+    for y in range(height):
+        raw_rows.append(0)  # filter type 0 (None)
+        raw_rows.extend(rgba[y * stride : (y + 1) * stride])
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(raw_rows), level=9))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _make_dmx_badge_png() -> tuple[bytes, float, float]:
+    """Build a crisp 2x Retina (52x24 px -> 26x12 pt) monochrome 'DMX' badge PNG.
+
+    Used with macOS `NSImage.setTemplate_(True)` so the menu bar icon stays small,
+    static, and automatically matches Light and Dark Mode.
+    """
+    w, h = 52, 24
+    alpha = bytearray(w * h)
+
+    def put(x: int, y: int, a: int = 255) -> None:
+        if 0 <= x < w and 0 <= y < h and a > alpha[y * w + x]:
+            alpha[y * w + x] = a
+
+    # Rounded-rectangle outline (1 pt = 2 px stroke, 5 px corner radius)
+    x0, y0, x1, y1, r = 1.0, 1.0, w - 2.0, h - 2.0, 5.0
+    for y in range(h):
+        for x in range(w):
+            # Signed distance to rounded rectangle
+            qx = max(x0 + r - x, 0.0, x - (x1 - r))
+            qy = max(y0 + r - y, 0.0, y - (y1 - r))
+            if qx > 0.0 or qy > 0.0:
+                sd = math.hypot(qx, qy) - r
+            else:
+                sd = max(x0 - x, x - x1, y0 - y, y - y1)
+            # 2 px stroke around sd in [-1.8, 0.2]
+            dist_stroke = abs(sd + 0.8) - 0.9
+            if dist_stroke <= 0.0:
+                put(x, y, 255)
+            elif dist_stroke < 1.0:
+                put(x, y, int((1.0 - dist_stroke) * 255))
+
+    # Crisp 2x pixel glyphs for "D", "M", "X" (height 7 -> 14 px, centered vertically at y=5..18)
+    glyphs = {
+        "D": [
+            "11110",
+            "10001",
+            "10001",
+            "10001",
+            "10001",
+            "10001",
+            "11110",
+        ],
+        "M": [
+            "100001",
+            "110011",
+            "101101",
+            "100001",
+            "100001",
+            "100001",
+            "100001",
+        ],
+        "X": [
+            "10001",
+            "10001",
+            "01010",
+            "00100",
+            "01010",
+            "10001",
+            "10001",
+        ],
+    }
+
+    # Total width: D(10) + gap(3) + M(12) + gap(3) + X(10) = 38 px -> start x = (52 - 38) // 2 = 7
+    cursor_x = 7
+    base_y = 5
+    for ch in ("D", "M", "X"):
+        rows = glyphs[ch]
+        for gy, row in enumerate(rows):
+            for gx, bit in enumerate(row):
+                if bit == "1":
+                    for dy in (0, 1):
+                        for dx in (0, 1):
+                            put(cursor_x + gx * 2 + dx, base_y + gy * 2 + dy, 255)
+        cursor_x += len(rows[0]) * 2 + 3
+
+    rgba = bytearray(w * h * 4)
+    for i, a in enumerate(alpha):
+        rgba[i * 4 + 3] = a  # black pixels with alpha (NSImage template uses alpha channel)
+
+    return _encode_rgba_png(w, h, bytes(rgba)), w / 2.0, h / 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +339,9 @@ def _run_macos_menubar(ctrl: TrayController) -> int:
     objc.class_addMethod.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p]
     objc.class_addMethod.restype = ctypes.c_bool
 
+    class NSSize(ctypes.Structure):
+        _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
     msg_addr = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
     send0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(msg_addr)
     send1_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(msg_addr)
@@ -226,6 +349,10 @@ def _run_macos_menubar(ctrl: TrayController) -> int:
     send1_long = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(msg_addr)
     send1_bool = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(msg_addr)
     send1_double = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double)(msg_addr)
+    send1_size = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, NSSize)(msg_addr)
+    send2_bytes = ctypes.CFUNCTYPE(
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ulong
+    )(msg_addr)
     send3_ptr = ctypes.CFUNCTYPE(
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -249,6 +376,8 @@ def _run_macos_menubar(ctrl: TrayController) -> int:
     sel = objc.sel_registerName
 
     NSString = cls(b"NSString")
+    NSData = cls(b"NSData")
+    NSImage = cls(b"NSImage")
     NSApplication = cls(b"NSApplication")
     NSStatusBar = cls(b"NSStatusBar")
     NSMenu = cls(b"NSMenu")
@@ -283,6 +412,15 @@ def _run_macos_menubar(ctrl: TrayController) -> int:
     status_item = send1_double(status_bar, sel(b"statusItemWithLength:"), -1.0)
     button = send0(status_item, sel(b"button"))
 
+    # Compact static monochrome "DMX" badge icon (no status indicator until clicked)
+    png_bytes, pt_w, pt_h = _make_dmx_badge_png()
+    ns_data = send2_bytes(NSData, sel(b"dataWithBytes:length:"), png_bytes, len(png_bytes))
+    icon_img = send1_ptr(send0(NSImage, sel_alloc), sel(b"initWithData:"), ns_data)
+    send1_size(icon_img, sel(b"setSize:"), NSSize(pt_w, pt_h))
+    send1_bool(icon_img, sel(b"setTemplate:"), True)
+    send1_ptr(button, sel(b"setImage:"), icon_img)
+    send1_ptr(button, sel_set_tooltip, nsstr("DMXFLX Art-Net Bridge"))
+
     menu = send0(send0(NSMenu, sel_alloc), sel_init)
     send1_bool(menu, sel(b"setAutoenablesItems:"), False)
 
@@ -299,14 +437,9 @@ def _run_macos_menubar(ctrl: TrayController) -> int:
         delegate_cls = objc.objc_allocateClassPair(NSObject, delegate_cls_name, 0)
 
     ACTION_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
-    keepalive_refs: list[Any] = [pool]
+    keepalive_refs: list[Any] = [pool, icon_img, png_bytes]
 
-    title_by_state = {
-        "streaming": "\U0001F7E2 DMX",     # Green circle
-        "ready": "\U0001F7E1 DMX",         # Yellow circle
-        "disconnected": "\U0001F534 DMX",  # Red circle
-    }
-
+    item_status = make_item("Status: Starting...", enabled=False)
     item_flx = make_item("FLX10: Starting...", enabled=False)
     item_artnet = make_item("Art-Net: Starting...", enabled=False)
     item_channels = make_item("Channels: all-zero", enabled=False)
@@ -318,8 +451,7 @@ def _run_macos_menubar(ctrl: TrayController) -> int:
     def refresh_ui() -> None:
         st = ctrl.poll_status()
         lines = ctrl.format_lines(st)
-        send1_ptr(button, sel_set_title, nsstr(title_by_state[lines["state"]]))
-        send1_ptr(button, sel_set_tooltip, nsstr(lines["tooltip"]))
+        send1_ptr(item_status, sel_set_title, nsstr(lines["status"]))
         send1_ptr(item_flx, sel_set_title, nsstr(lines["flx"]))
         send1_ptr(item_artnet, sel_set_title, nsstr(lines["artnet"]))
         send1_ptr(item_channels, sel_set_title, nsstr(lines["channels"]))
@@ -327,6 +459,9 @@ def _run_macos_menubar(ctrl: TrayController) -> int:
         send1_ptr(item_uni, sel_set_title, nsstr(lines["universe"]))
 
     def _on_tick(_self, _cmd, _timer) -> None:
+        refresh_ui()
+
+    def _on_menu_will_open(_self, _cmd, _menu) -> None:
         refresh_ui()
 
     def _on_toggle_bind(_self, _cmd, _sender) -> None:
@@ -347,6 +482,7 @@ def _run_macos_menubar(ctrl: TrayController) -> int:
 
     for name, fn in (
         (b"onTick:", _on_tick),
+        (b"menuWillOpen:", _on_menu_will_open),
         (b"onToggleBind:", _on_toggle_bind),
         (b"onToggleUniverse:", _on_toggle_universe),
         (b"onBlackout:", _on_blackout),
@@ -364,6 +500,7 @@ def _run_macos_menubar(ctrl: TrayController) -> int:
         send1_ptr(it, sel_set_target, delegate)
 
     for it in (
+        item_status,
         item_flx,
         item_artnet,
         item_channels,
@@ -376,6 +513,7 @@ def _run_macos_menubar(ctrl: TrayController) -> int:
     ):
         send1_ptr(menu, sel_add_item, it)
 
+    send1_ptr(menu, sel(b"setDelegate:"), delegate)
     send1_ptr(status_item, sel(b"setMenu:"), menu)
 
     ctrl.start()
@@ -630,6 +768,7 @@ def _run_windows_tray(ctrl: TrayController) -> int:
     def show_menu(hwnd: int) -> None:
         update_tray(hwnd, NIM_MODIFY)
         hmenu = user32.CreatePopupMenu()
+        user32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, last_lines["status"])
         user32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, last_lines["flx"])
         user32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, last_lines["artnet"])
         user32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, last_lines["channels"])
