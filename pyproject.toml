@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dmxflx"
+version = "0.1.0"
+description = "Art-Net (UDP 6454) to AlphaTheta DDJ-FLX10 USB HID DMX512 bridge without rekordbox"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Giorgio Longo", email = "giorgio2.longo@mail.polimi.it" },
+]
+keywords = ["dmx", "dmx512", "art-net", "artnet", "ddj-flx10", "alphatheta", "pioneer-dj", "lighting", "usb-hid", "qlcplus", "touchdesigner"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio",
+    "Topic :: System :: Hardware :: Hardware Drivers",
+]
+dependencies = []
+
+[project.optional-dependencies]
+hidapi = ["hidapi>=0.14.0"]
+
+[project.scripts]
+dmxflx-bridge = "dmxflx.bridge:main"
+dmxflx-send = "dmxflx.driver:main"
+dmxflx-inspect = "dmxflx.inspect_usb:main"
+
+[tool.setuptools.packages.find]
+include = ["dmxflx*"]

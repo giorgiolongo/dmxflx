@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Capture / debug files
+captures/
+*.pcap
+*.pcapng
+*.asm
+*.bin
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
