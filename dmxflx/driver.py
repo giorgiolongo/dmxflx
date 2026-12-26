@@ -4,7 +4,9 @@
 Transport backends:
   - ``iokit`` (default on macOS): calls IOKit's ``IOHIDManager`` /
     ``IOHIDDeviceSetReport`` directly via ``ctypes`` (zero external dependencies).
-  - ``hidapi`` (default on Linux/Windows, optional on macOS): uses ``hidapi``
+  - ``win32`` (default on Windows): calls Win32 ``setupapi.dll`` / ``hid.dll`` /
+    ``kernel32.dll`` ``WriteFile`` directly via ``ctypes`` (zero external dependencies).
+  - ``hidapi`` (default on Linux, optional on macOS/Windows): uses ``hidapi``
     (``pip install dmxflx[hidapi]``).
 """
 
@@ -34,6 +36,75 @@ _kCFNumberSInt32Type = 3
 _kIOHIDOptionsTypeNone = 0
 _kIOHIDReportTypeOutput = 1
 _kIOReturnSuccess = 0
+
+# Windows SetupAPI / CreateFile constants
+_DIGCF_PRESENT = 0x00000002
+_DIGCF_DEVICEINTERFACE = 0x00000010
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_FILE_SHARE_READ = 0x00000001
+_FILE_SHARE_WRITE = 0x00000002
+_OPEN_EXISTING = 3
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_HIDP_STATUS_SUCCESS = 0x00110000
+
+
+class _Win32GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_uint8 * 8),
+    ]
+
+
+class _Win32SPDeviceInterfaceData(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("InterfaceClassGuid", _Win32GUID),
+        ("Flags", ctypes.c_uint32),
+        ("Reserved", ctypes.c_size_t),
+    ]
+
+
+class _Win32HIDDAttributes(ctypes.Structure):
+    _fields_ = [
+        ("Size", ctypes.c_uint32),
+        ("VendorID", ctypes.c_uint16),
+        ("ProductID", ctypes.c_uint16),
+        ("VersionNumber", ctypes.c_uint16),
+    ]
+
+
+class _Win32HIDPCaps(ctypes.Structure):
+    _fields_ = [
+        ("Usage", ctypes.c_uint16),
+        ("UsagePage", ctypes.c_uint16),
+        ("InputReportByteLength", ctypes.c_uint16),
+        ("OutputReportByteLength", ctypes.c_uint16),
+        ("FeatureReportByteLength", ctypes.c_uint16),
+        ("Reserved", ctypes.c_uint16 * 17),
+        ("NumberLinkCollectionNodes", ctypes.c_uint16),
+        ("NumberInputButtonCaps", ctypes.c_uint16),
+        ("NumberInputValueCaps", ctypes.c_uint16),
+        ("NumberInputDataIndices", ctypes.c_uint16),
+        ("NumberOutputButtonCaps", ctypes.c_uint16),
+        ("NumberOutputValueCaps", ctypes.c_uint16),
+        ("NumberOutputDataIndices", ctypes.c_uint16),
+        ("NumberFeatureButtonCaps", ctypes.c_uint16),
+        ("NumberFeatureValueCaps", ctypes.c_uint16),
+        ("NumberFeatureDataIndices", ctypes.c_uint16),
+    ]
+
+
+def default_backend_for_system(system_name: str | None = None) -> str:
+    """Return the default HID backend for the given OS name."""
+    name = system_name or platform.system()
+    if name == "Darwin":
+        return "iokit"
+    if name == "Windows":
+        return "win32"
+    return "hidapi"
 
 
 def build_dmx_reports(universe: bytes | bytearray) -> list[bytes]:
@@ -221,6 +292,246 @@ class _IOKitBackend:
             raise OSError(f"IOHIDDeviceSetReport failed: 0x{rc & 0xFFFFFFFF:08x}")
 
 
+class _Win32HIDBackend:
+    """Zero-dependency native Windows HID backend via Win32 SetupAPI + hid.dll + WriteFile."""
+
+    def __init__(self, vid: int, pid: int) -> None:
+        self.vid = vid
+        self.pid = pid
+        if not hasattr(ctypes, "WinDLL"):
+            raise RuntimeError("The 'win32' backend is only available on Windows")
+        win_dll = ctypes.WinDLL  # type: ignore[attr-defined]
+        self.kernel32 = win_dll("kernel32", use_last_error=True)
+        self.setupapi = win_dll("setupapi", use_last_error=True)
+        self.hid = win_dll("hid", use_last_error=True)
+        self._bind_signatures()
+        self._handle: int | None = None
+        self._output_report_len: int = REPORT_SIZE + 1  # 129 bytes (Report ID 0x00 + 128B)
+
+    def _bind_signatures(self) -> None:
+        self.hid.HidD_GetHidGuid.argtypes = [ctypes.POINTER(_Win32GUID)]
+        self.hid.HidD_GetHidGuid.restype = None
+
+        self.hid.HidD_GetAttributes.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Win32HIDDAttributes)]
+        self.hid.HidD_GetAttributes.restype = ctypes.c_uint8
+
+        self.hid.HidD_GetPreparsedData.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        self.hid.HidD_GetPreparsedData.restype = ctypes.c_uint8
+
+        self.hid.HidD_FreePreparsedData.argtypes = [ctypes.c_void_p]
+        self.hid.HidD_FreePreparsedData.restype = ctypes.c_uint8
+
+        self.hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Win32HIDPCaps)]
+        self.hid.HidP_GetCaps.restype = ctypes.c_uint32
+
+        self.hid.HidD_SetOutputReport.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        self.hid.HidD_SetOutputReport.restype = ctypes.c_uint8
+
+        self.setupapi.SetupDiGetClassDevsW.argtypes = [
+            ctypes.POINTER(_Win32GUID),
+            ctypes.c_wchar_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        self.setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+
+        self.setupapi.SetupDiEnumDeviceInterfaces.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_Win32GUID),
+            ctypes.c_uint32,
+            ctypes.POINTER(_Win32SPDeviceInterfaceData),
+        ]
+        self.setupapi.SetupDiEnumDeviceInterfaces.restype = ctypes.c_int
+
+        self.setupapi.SetupDiGetDeviceInterfaceDetailW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_Win32SPDeviceInterfaceData),
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        ]
+        self.setupapi.SetupDiGetDeviceInterfaceDetailW.restype = ctypes.c_int
+
+        self.setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+        self.setupapi.SetupDiDestroyDeviceInfoList.restype = ctypes.c_int
+
+        self.kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        self.kernel32.CreateFileW.restype = ctypes.c_void_p
+
+        self.kernel32.WriteFile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        ]
+        self.kernel32.WriteFile.restype = ctypes.c_int
+
+        self.kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        self.kernel32.CloseHandle.restype = ctypes.c_int
+
+    def _enumerate_hid_paths(self) -> list[str]:
+        guid = _Win32GUID()
+        self.hid.HidD_GetHidGuid(ctypes.byref(guid))
+
+        dev_info = self.setupapi.SetupDiGetClassDevsW(
+            ctypes.byref(guid),
+            None,
+            None,
+            _DIGCF_PRESENT | _DIGCF_DEVICEINTERFACE,
+        )
+        if not dev_info or dev_info == _INVALID_HANDLE_VALUE:
+            raise OSError(f"SetupDiGetClassDevsW failed (error={ctypes.get_last_error()})")
+
+        paths: list[str] = []
+        # SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 8 on 64-bit Windows, 6 on 32-bit Windows
+        detail_cb_size = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+        try:
+            index = 0
+            while True:
+                iface_data = _Win32SPDeviceInterfaceData()
+                iface_data.cbSize = ctypes.sizeof(_Win32SPDeviceInterfaceData)
+                ok = self.setupapi.SetupDiEnumDeviceInterfaces(
+                    dev_info,
+                    None,
+                    ctypes.byref(guid),
+                    index,
+                    ctypes.byref(iface_data),
+                )
+                if not ok:
+                    break
+                index += 1
+
+                req_size = ctypes.c_uint32(0)
+                self.setupapi.SetupDiGetDeviceInterfaceDetailW(
+                    dev_info,
+                    ctypes.byref(iface_data),
+                    None,
+                    0,
+                    ctypes.byref(req_size),
+                    None,
+                )
+                if req_size.value <= 4:
+                    continue
+
+                detail_buf = ctypes.create_string_buffer(req_size.value)
+                ctypes.cast(detail_buf, ctypes.POINTER(ctypes.c_uint32))[0] = detail_cb_size
+                ok = self.setupapi.SetupDiGetDeviceInterfaceDetailW(
+                    dev_info,
+                    ctypes.byref(iface_data),
+                    detail_buf,
+                    req_size.value,
+                    None,
+                    None,
+                )
+                if ok:
+                    paths.append(ctypes.wstring_at(ctypes.addressof(detail_buf) + 4))
+        finally:
+            self.setupapi.SetupDiDestroyDeviceInfoList(dev_info)
+
+        return paths
+
+    def open(self) -> None:
+        fallback_handle: int | None = None
+        fallback_len = REPORT_SIZE + 1
+
+        for path in self._enumerate_hid_paths():
+            handle = self.kernel32.CreateFileW(
+                path,
+                _GENERIC_READ | _GENERIC_WRITE,
+                _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+                None,
+                _OPEN_EXISTING,
+                0,
+                None,
+            )
+            if not handle or handle == _INVALID_HANDLE_VALUE:
+                continue
+
+            attrs = _Win32HIDDAttributes()
+            attrs.Size = ctypes.sizeof(_Win32HIDDAttributes)
+            if not self.hid.HidD_GetAttributes(handle, ctypes.byref(attrs)):
+                self.kernel32.CloseHandle(handle)
+                continue
+
+            if attrs.VendorID != self.vid or attrs.ProductID != self.pid:
+                self.kernel32.CloseHandle(handle)
+                continue
+
+            usage_page = 0
+            out_len = REPORT_SIZE + 1
+            ppd = ctypes.c_void_p()
+            if self.hid.HidD_GetPreparsedData(handle, ctypes.byref(ppd)):
+                try:
+                    caps = _Win32HIDPCaps()
+                    if self.hid.HidP_GetCaps(ppd, ctypes.byref(caps)) == _HIDP_STATUS_SUCCESS:
+                        usage_page = caps.UsagePage
+                        if caps.OutputReportByteLength:
+                            out_len = caps.OutputReportByteLength
+                finally:
+                    self.hid.HidD_FreePreparsedData(ppd)
+
+            if usage_page == HID_USAGE_PAGE:
+                if fallback_handle is not None:
+                    self.kernel32.CloseHandle(fallback_handle)
+                self._handle = handle
+                self._output_report_len = out_len
+                return
+
+            if fallback_handle is None:
+                fallback_handle = handle
+                fallback_len = out_len
+            else:
+                self.kernel32.CloseHandle(handle)
+
+        if fallback_handle is not None:
+            self._handle = fallback_handle
+            self._output_report_len = fallback_len
+            return
+
+        raise RuntimeError(
+            f"DDJ-FLX10 HID device (VID=0x{self.vid:04x}, PID=0x{self.pid:04x}) not found"
+        )
+
+    def close(self) -> None:
+        if self._handle is not None:
+            self.kernel32.CloseHandle(self._handle)
+            self._handle = None
+
+    def write_report(self, report: bytes) -> None:
+        if self._handle is None:
+            raise RuntimeError("Device is not open")
+        # Windows HID expects leading Report ID byte 0x00 + 128-byte report (= 129 bytes)
+        buf = b"\x00" + report
+        if len(buf) < self._output_report_len:
+            buf = buf + bytes(self._output_report_len - len(buf))
+        written = ctypes.c_uint32(0)
+        ok = self.kernel32.WriteFile(
+            self._handle,
+            buf,
+            len(buf),
+            ctypes.byref(written),
+            None,
+        )
+        if ok and written.value == len(buf):
+            return
+        # Fallback to HidD_SetOutputReport (control transfer) if WriteFile is unsupported
+        if self.hid.HidD_SetOutputReport(self._handle, buf, len(buf)):
+            return
+        err = ctypes.get_last_error()
+        raise OSError(f"Windows HID write failed (Win32 error={err}, written={written.value}/{len(buf)})")
+
+
 class _HidApiBackend:
     """Cross-platform hidapi backend (Linux/Windows/macOS, requires `pip install hidapi`)."""
 
@@ -277,14 +588,18 @@ class FLX10DMX:
         self.vid = vid
         self.pid = pid
         if backend == "auto":
-            backend = "iokit" if platform.system() == "Darwin" else "hidapi"
+            backend = default_backend_for_system()
         self.backend_name = backend
         if backend == "iokit":
-            self._backend: _IOKitBackend | _HidApiBackend = _IOKitBackend(vid, pid)
+            self._backend: _IOKitBackend | _Win32HIDBackend | _HidApiBackend = _IOKitBackend(vid, pid)
+        elif backend == "win32":
+            self._backend = _Win32HIDBackend(vid, pid)
         elif backend == "hidapi":
             self._backend = _HidApiBackend(vid, pid)
         else:
-            raise ValueError(f"Unsupported backend: {backend!r} (use 'auto', 'iokit', or 'hidapi')")
+            raise ValueError(
+                f"Unsupported backend: {backend!r} (use 'auto', 'iokit', 'win32', or 'hidapi')"
+            )
 
     def open(self) -> None:
         self._backend.open()
@@ -362,9 +677,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--backend",
-        choices=("auto", "iokit", "hidapi"),
+        choices=("auto", "iokit", "win32", "hidapi"),
         default="auto",
-        help="USB HID backend (default: auto -> iokit on macOS, hidapi elsewhere)",
+        help="USB HID backend (default: auto -> iokit on macOS, win32 on Windows, hidapi on Linux)",
     )
     parser.add_argument(
         "--dump",
@@ -387,7 +702,8 @@ def main(argv: list[str] | None = None) -> int:
         stop = True
 
     signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_signal)
 
     with FLX10DMX(backend=args.backend) as dmx:
         active = [(i + 1, v) for i, v in enumerate(universe) if v != 0]

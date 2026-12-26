@@ -376,9 +376,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--backend",
-        choices=("auto", "iokit", "hidapi"),
+        choices=("auto", "iokit", "win32", "hidapi"),
         default="auto",
-        help="USB HID backend (default: auto -> iokit on macOS, hidapi elsewhere)",
+        help="USB HID backend (default: auto -> iokit on macOS, win32 on Windows, hidapi on Linux)",
     )
     parser.add_argument(
         "-m",
@@ -404,7 +404,8 @@ def main(argv: list[str] | None = None) -> int:
         bridge.stop()
 
     signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_signal)
 
     bridge.run()
     return 0

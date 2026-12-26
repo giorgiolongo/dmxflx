@@ -1,7 +1,8 @@
-"""Unit tests for DDJ-FLX10 HID DMX framing and Art-Net protocol handling."""
+"""Unit tests for DDJ-FLX10 HID DMX framing, backend selection, and Art-Net handling."""
 
 from __future__ import annotations
 
+import ctypes
 import struct
 import unittest
 
@@ -18,7 +19,12 @@ from dmxflx.driver import (
     DMX_CMD_ID,
     NUM_CHUNKS,
     REPORT_SIZE,
+    _Win32GUID,
+    _Win32HIDDAttributes,
+    _Win32HIDPCaps,
+    _Win32SPDeviceInterfaceData,
     build_dmx_reports,
+    default_backend_for_system,
     parse_channel_assignments,
 )
 
@@ -34,7 +40,6 @@ class TestFLX10HIDProtocol(unittest.TestCase):
 
     def test_build_dmx_reports_chunk_boundaries(self) -> None:
         uni = bytearray(512)
-        # Sentinel values at start, every chunk boundary, and end
         sentinels = {
             1: 0xAA,
             2: 0x55,
@@ -53,25 +58,19 @@ class TestFLX10HIDProtocol(unittest.TestCase):
             uni[ch - 1] = val
 
         reports = build_dmx_reports(uni)
-        # Chunk 1: byte 6 is DMX Start Code (0x00), byte 7 is ch 1, byte 127 is ch 121
         self.assertEqual(reports[0][6], 0x00)
         self.assertEqual(reports[0][7:10], bytes([0xAA, 0x55, 0xFF]))
         self.assertEqual(reports[0][127], 0x11)
-        # Chunk 2: ch 122..243
         self.assertEqual(reports[1][6], 0x22)
         self.assertEqual(reports[1][127], 0x33)
-        # Chunk 3: ch 244..365
         self.assertEqual(reports[2][6], 0x44)
         self.assertEqual(reports[2][127], 0x66)
-        # Chunk 4: ch 366..487
         self.assertEqual(reports[3][6], 0x77)
         self.assertEqual(reports[3][127], 0x88)
-        # Chunk 5: ch 488..512 (25 bytes at offsets 6..30), followed by 97 zero bytes
         self.assertEqual(reports[4][6], 0x99)
         self.assertEqual(reports[4][30], 0xEE)
         self.assertEqual(reports[4][31:], bytes(97))
 
-        # Reconstructing payload stream yields exact [0x00] + uni + zero padding
         reconstructed = b"".join(r[6:] for r in reports)
         self.assertEqual(reconstructed[0], 0x00)
         self.assertEqual(reconstructed[1:513], bytes(uni))
@@ -96,10 +95,20 @@ class TestFLX10HIDProtocol(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_channel_assignments(["1=256"])
 
+    def test_backend_selection_and_win32_struct_layouts(self) -> None:
+        self.assertEqual(default_backend_for_system("Darwin"), "iokit")
+        self.assertEqual(default_backend_for_system("Windows"), "win32")
+        self.assertEqual(default_backend_for_system("Linux"), "hidapi")
+
+        self.assertEqual(ctypes.sizeof(_Win32GUID), 16)
+        self.assertEqual(ctypes.sizeof(_Win32HIDDAttributes), 12)
+        self.assertEqual(ctypes.sizeof(_Win32HIDPCaps), 64)
+        expected_iface_size = 32 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+        self.assertEqual(ctypes.sizeof(_Win32SPDeviceInterfaceData), expected_iface_size)
+
 
 class TestArtNetProtocol(unittest.TestCase):
     def test_build_art_poll_reply(self) -> None:
-        # Net=1, SubNet=2, Universe=3 -> Port-Address = (1 << 8) | (2 << 4) | 3 = 0x123
         reply = build_art_poll_reply(b"\x7f\x00\x00\x01", 6454, 0x123)
         self.assertEqual(len(reply), 239)
         self.assertEqual(reply[:8], ARTNET_HEADER)
@@ -118,7 +127,6 @@ class TestArtNetProtocol(unittest.TestCase):
 
     def test_parse_op_dmx(self) -> None:
         payload = bytes([0xAA, 0x55, 0xFF, 0x00, 0x10, 0x20])
-        # Net=2, SubNet=1, Universe=5 -> SubUni=0x15, Port-Address=0x215
         pkt = (
             ARTNET_HEADER
             + struct.pack("<H", OP_DMX)
@@ -142,8 +150,14 @@ class TestArtNetProtocol(unittest.TestCase):
     def test_parse_rejects_malformed_packets(self) -> None:
         self.assertIsNone(parse_artnet_packet(b"NOT-ARTNET"))
         self.assertIsNone(parse_artnet_packet(ARTNET_HEADER + struct.pack("<H", OP_DMX)))
-        # Declared length larger than actual payload
-        bad = ARTNET_HEADER + struct.pack("<H", OP_DMX) + struct.pack(">H", 14) + bytes([0, 0, 0, 0]) + struct.pack(">H", 100) + bytes(10)
+        bad = (
+            ARTNET_HEADER
+            + struct.pack("<H", OP_DMX)
+            + struct.pack(">H", 14)
+            + bytes([0, 0, 0, 0])
+            + struct.pack(">H", 100)
+            + bytes(10)
+        )
         self.assertIsNone(parse_artnet_packet(bad))
 
 
