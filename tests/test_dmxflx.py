@@ -1,4 +1,4 @@
-"""Unit tests for DDJ-FLX10 HID DMX framing, backend selection, and Art-Net handling."""
+"""Unit tests for DDJ-FLX10 HID DMX framing, backend selection, Art-Net, and tray UI logic."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from dmxflx.bridge import (
     OP_DMX,
     OP_POLL,
     OP_POLL_REPLY,
+    BridgeStatus,
     build_art_poll_reply,
     parse_artnet_packet,
 )
@@ -27,6 +28,7 @@ from dmxflx.driver import (
     default_backend_for_system,
     parse_channel_assignments,
 )
+from dmxflx.tray import TrayController, _make_circle_rgba_bitmap
 
 
 class TestFLX10HIDProtocol(unittest.TestCase):
@@ -44,15 +46,15 @@ class TestFLX10HIDProtocol(unittest.TestCase):
             1: 0xAA,
             2: 0x55,
             3: 0xFF,
-            121: 0x11,  # last byte of chunk 1
-            122: 0x22,  # first byte of chunk 2
-            243: 0x33,  # last byte of chunk 2
-            244: 0x44,  # first byte of chunk 3
-            365: 0x66,  # last byte of chunk 3
-            366: 0x77,  # first byte of chunk 4
-            487: 0x88,  # last byte of chunk 4
-            488: 0x99,  # first byte of chunk 5
-            512: 0xEE,  # final DMX channel
+            121: 0x11,
+            122: 0x22,
+            243: 0x33,
+            244: 0x44,
+            365: 0x66,
+            366: 0x77,
+            487: 0x88,
+            488: 0x99,
+            512: 0xEE,
         }
         for ch, val in sentinels.items():
             uni[ch - 1] = val
@@ -115,10 +117,10 @@ class TestArtNetProtocol(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<H", reply, 8)[0], OP_POLL_REPLY)
         self.assertEqual(reply[10:14], b"\x7f\x00\x00\x01")
         self.assertEqual(struct.unpack_from("<H", reply, 14)[0], 6454)
-        self.assertEqual(reply[18], 1)     # NetSwitch
-        self.assertEqual(reply[19], 2)     # SubSwitch
-        self.assertEqual(reply[190], 3)    # SwOut[0]
-        self.assertEqual(reply[174], 0x80) # DMX output port
+        self.assertEqual(reply[18], 1)
+        self.assertEqual(reply[19], 2)
+        self.assertEqual(reply[190], 3)
+        self.assertEqual(reply[174], 0x80)
         self.assertTrue(reply[26:44].startswith(b"DDJ-FLX10 DMX\x00"))
 
     def test_parse_op_poll(self) -> None:
@@ -159,6 +161,63 @@ class TestArtNetProtocol(unittest.TestCase):
             + bytes(10)
         )
         self.assertIsNone(parse_artnet_packet(bad))
+
+
+class TestTrayHelpers(unittest.TestCase):
+    def test_bridge_status_states(self) -> None:
+        base = dict(
+            rx_packets=100,
+            tx_frames=200,
+            poll_replies=1,
+            bind_host="127.0.0.1",
+            port=6454,
+            any_universe=True,
+            port_address=0,
+            active_channels=((1, 255),),
+            last_source="127.0.0.1:6454",
+            last_error="",
+            backend="iokit",
+            dry_run=False,
+        )
+        self.assertEqual(BridgeStatus(connected=False, artnet_active=False, **base).state, "disconnected")
+        self.assertEqual(BridgeStatus(connected=True, artnet_active=False, **base).state, "ready")
+        self.assertEqual(BridgeStatus(connected=True, artnet_active=True, **base).state, "streaming")
+
+    def test_tray_format_lines_and_circle_bitmap(self) -> None:
+        ctrl = TrayController(
+            {"bind_host": "127.0.0.1", "port": 6454, "port_address": 0, "any_universe": True, "fps": 40.0},
+            dry_run=True,
+        )
+        ctrl.rx_rate = 40
+        ctrl.tx_rate = 40
+        st = BridgeStatus(
+            connected=True,
+            artnet_active=True,
+            rx_packets=40,
+            tx_frames=40,
+            poll_replies=1,
+            bind_host="127.0.0.1",
+            port=6454,
+            any_universe=True,
+            port_address=0,
+            active_channels=((1, 255), (2, 128)),
+            last_source="127.0.0.1:6454",
+            last_error="",
+            backend="iokit",
+            dry_run=False,
+        )
+        lines = ctrl.format_lines(st)
+        self.assertEqual(lines["state"], "streaming")
+        self.assertIn("Connected (40 fps)", lines["flx"])
+        self.assertIn("40 pkt/s", lines["artnet"])
+        self.assertIn("1:255 2:128", lines["channels"])
+
+        bgra, mask = _make_circle_rgba_bitmap((34, 197, 94), size=16)
+        self.assertEqual(len(bgra), 16 * 16 * 4)
+        self.assertEqual(len(mask), 16 * 2)
+        # Center pixel must be opaque, corner pixel must be transparent (mask bit set)
+        self.assertEqual(bgra[(8 * 16 + 8) * 4 + 3], 255)
+        self.assertEqual(mask[0] & 0x80, 0x80)
 
 
 if __name__ == "__main__":

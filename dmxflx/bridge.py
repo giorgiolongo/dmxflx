@@ -16,6 +16,7 @@ import struct
 import sys
 import threading
 import time
+from dataclasses import dataclass
 
 from .driver import FLX10DMX, build_dmx_reports
 
@@ -24,6 +25,35 @@ ARTNET_PORT = 6454
 OP_POLL = 0x2000
 OP_POLL_REPLY = 0x2100
 OP_DMX = 0x5000
+
+
+@dataclass(frozen=True)
+class BridgeStatus:
+    """Thread-safe snapshot of live bridge telemetry."""
+
+    connected: bool
+    artnet_active: bool
+    rx_packets: int
+    tx_frames: int
+    poll_replies: int
+    bind_host: str
+    port: int
+    any_universe: bool
+    port_address: int
+    active_channels: tuple[tuple[int, int], ...]
+    last_source: str
+    last_error: str
+    backend: str
+    dry_run: bool
+
+    @property
+    def state(self) -> str:
+        """High-level health state: 'streaming', 'ready', or 'disconnected'."""
+        if not self.connected and not self.dry_run:
+            return "disconnected"
+        if self.artnet_active:
+            return "streaming"
+        return "ready"
 
 
 def _local_ipv4_for(dest_ip: str) -> bytes:
@@ -132,6 +162,7 @@ class ArtNetFLX10Bridge:
         dry_run: bool = False,
         monitor: bool = False,
         backend: str = "auto",
+        quiet: bool = False,
     ) -> None:
         self.bind_host = bind_host
         self.port = port
@@ -142,6 +173,7 @@ class ArtNetFLX10Bridge:
         self.dry_run = dry_run
         self.monitor = monitor
         self.backend = backend
+        self.quiet = quiet
 
         self._lock = threading.Lock()
         self._universe = bytearray(512)
@@ -153,10 +185,56 @@ class ArtNetFLX10Bridge:
         self._poll_replies = 0
         self._last_rx_time = 0.0
         self._last_source = ""
+        self._last_error = ""
         self._connected = False
+        self._active_backend = backend
 
         self._sock: socket.socket | None = None
         self._dmx: FLX10DMX | None = None
+        self._bg_thread: threading.Thread | None = None
+
+    def _log(self, msg: str, *, err: bool = False) -> None:
+        if self.quiet:
+            return
+        stream = sys.stderr if err else sys.stdout
+        print(msg, file=stream, flush=True)
+
+    def blackout_now(self) -> None:
+        """Immediately clear all 512 DMX channels to zero."""
+        with self._lock:
+            self._universe[:] = bytes(512)
+            self._dirty.set()
+
+    def get_status(self) -> BridgeStatus:
+        """Return a thread-safe snapshot of current bridge status."""
+        now = time.monotonic()
+        with self._lock:
+            nz = tuple((i + 1, v) for i, v in enumerate(self._universe) if v != 0)
+            rx = self._rx_packets
+            tx = self._tx_frames
+            polls = self._poll_replies
+            last_rx = self._last_rx_time
+            last_src = self._last_source
+            last_err = self._last_error
+            connected = self._connected
+            active_backend = self._active_backend
+        artnet_active = (last_rx > 0.0) and ((now - last_rx) < 2.0)
+        return BridgeStatus(
+            connected=connected,
+            artnet_active=artnet_active,
+            rx_packets=rx,
+            tx_frames=tx,
+            poll_replies=polls,
+            bind_host=self.bind_host,
+            port=self.port,
+            any_universe=self.any_universe,
+            port_address=self.port_address,
+            active_channels=nz,
+            last_source=last_src,
+            last_error=last_err,
+            backend=active_backend,
+            dry_run=self.dry_run,
+        )
 
     def _open_socket(self) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -179,21 +257,26 @@ class ArtNetFLX10Bridge:
         frame_interval = 1.0 / self.fps
         dmx = None if self.dry_run else FLX10DMX(backend=self.backend)
         self._dmx = dmx
+        if dmx is not None:
+            self._active_backend = dmx.backend_name
         last_err_log = 0.0
 
         while not self._stop.is_set():
             if dmx is not None and not self._connected:
                 try:
                     dmx.open()
-                    self._connected = True
-                    print(
-                        f"[FLX10] Connected to DDJ-FLX10 USB HID ({dmx.backend_name}, DMX OUT ready).",
-                        flush=True,
+                    with self._lock:
+                        self._connected = True
+                        self._last_error = ""
+                    self._log(
+                        f"[FLX10] Connected to DDJ-FLX10 USB HID ({dmx.backend_name}, DMX OUT ready)."
                     )
                 except Exception as exc:
+                    with self._lock:
+                        self._last_error = str(exc)
                     now = time.monotonic()
                     if now - last_err_log >= 5.0:
-                        print(f"[FLX10] Waiting for DDJ-FLX10 ({exc})...", file=sys.stderr, flush=True)
+                        self._log(f"[FLX10] Waiting for DDJ-FLX10 ({exc})...", err=True)
                         last_err_log = now
                     self._stop.wait(1.0)
                     continue
@@ -210,8 +293,10 @@ class ArtNetFLX10Bridge:
                     build_dmx_reports(frame)
                 self._tx_frames += 1
             except Exception as exc:
-                print(f"[FLX10] HID write error ({exc}); reconnecting...", file=sys.stderr, flush=True)
-                self._connected = False
+                self._log(f"[FLX10] HID write error ({exc}); reconnecting...", err=True)
+                with self._lock:
+                    self._connected = False
+                    self._last_error = str(exc)
                 if dmx is not None:
                     try:
                         dmx.close()
@@ -229,14 +314,15 @@ class ArtNetFLX10Bridge:
             if self.blackout_on_exit:
                 try:
                     dmx.blackout()
-                    print("\n[FLX10] Blackout sent.", flush=True)
+                    self._log("\n[FLX10] Blackout sent.")
                 except Exception:
                     pass
             try:
                 dmx.close()
             except Exception:
                 pass
-            self._connected = False
+            with self._lock:
+                self._connected = False
 
     def _monitor_loop(self) -> None:
         prev_rx = 0
@@ -245,47 +331,68 @@ class ArtNetFLX10Bridge:
             self._stop.wait(1.0)
             if self._stop.is_set():
                 break
-            rx = self._rx_packets
-            tx = self._tx_frames
-            rx_rate = rx - prev_rx
-            tx_rate = tx - prev_tx
-            prev_rx, prev_tx = rx, tx
-            with self._lock:
-                nz = [(i + 1, v) for i, v in enumerate(self._universe) if v != 0]
-            preview = " ".join(f"{ch}:{val}" for ch, val in nz[:12])
-            if len(nz) > 12:
-                preview += f" (+{len(nz) - 12})"
+            st = self.get_status()
+            rx_rate = st.rx_packets - prev_rx
+            tx_rate = st.tx_frames - prev_tx
+            prev_rx, prev_tx = st.rx_packets, st.tx_frames
+            preview = " ".join(f"{ch}:{val}" for ch, val in st.active_channels[:12])
+            if len(st.active_channels) > 12:
+                preview += f" (+{len(st.active_channels) - 12})"
             if not preview:
                 preview = "all-zero"
-            status = "DRY-RUN" if self.dry_run else ("OK" if self._connected else "DISCONNECTED")
+            status = "DRY-RUN" if st.dry_run else ("OK" if st.connected else "DISCONNECTED")
             sys.stdout.write(
                 f"\r[Bridge {status}] ArtNet RX: {rx_rate:3d} pkt/s | "
-                f"FLX10 TX: {tx_rate:2d} fps | Polls: {self._poll_replies} | Ch: {preview:<48s}"
+                f"FLX10 TX: {tx_rate:2d} fps | Polls: {st.poll_replies} | Ch: {preview:<48s}"
             )
             sys.stdout.flush()
 
-    def stop(self) -> None:
+    def start_background(self) -> None:
+        """Start the bridge in a background thread (for GUI/tray hosts)."""
+        if self._bg_thread is not None and self._bg_thread.is_alive():
+            return
+        self._stop.clear()
+        self._bg_thread = threading.Thread(target=self.run, name="dmxflx-bridge", daemon=True)
+        self._bg_thread.start()
+
+    def stop(self, join_timeout: float = 2.5) -> None:
+        """Request shutdown and optionally wait for the background thread."""
         self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        if self._bg_thread is not None and self._bg_thread is not threading.current_thread():
+            self._bg_thread.join(timeout=join_timeout)
+            self._bg_thread = None
 
     def run(self) -> None:
-        self._sock = self._open_socket()
+        try:
+            self._sock = self._open_socket()
+        except OSError as exc:
+            with self._lock:
+                self._last_error = f"UDP bind {self.bind_host}:{self.port} failed: {exc}"
+            self._log(f"[ArtNet] {self._last_error}", err=True)
+            return
+
         net = (self.port_address >> 8) & 0x7F
         subnet = (self.port_address >> 4) & 0x0F
         uni = self.port_address & 0x0F
         uni_desc = "ANY" if self.any_universe else f"{self.port_address} (Net={net}, SubNet={subnet}, Uni={uni})"
 
-        print("AlphaTheta DDJ-FLX10 Art-Net Bridge", flush=True)
-        print(f"  Listening : udp://{self.bind_host}:{self.port}", flush=True)
-        print(f"  Universe  : {uni_desc}", flush=True)
-        print(f"  DMX Rate  : {self.fps:.1f} Hz (5 x 128B HID reports/frame)", flush=True)
-        print(f"  Mode      : {'DRY-RUN (no USB writes)' if self.dry_run else f'LIVE USB HID ({self.backend})'}", flush=True)
-        print("  Press Ctrl+C to stop.\n", flush=True)
+        self._log("AlphaTheta DDJ-FLX10 Art-Net Bridge")
+        self._log(f"  Listening : udp://{self.bind_host}:{self.port}")
+        self._log(f"  Universe  : {uni_desc}")
+        self._log(f"  DMX Rate  : {self.fps:.1f} Hz (5 x 128B HID reports/frame)")
+        self._log(f"  Mode      : {'DRY-RUN (no USB writes)' if self.dry_run else f'LIVE USB HID ({self.backend})'}")
+        self._log("  Press Ctrl+C to stop.\n")
 
         tx_thread = threading.Thread(target=self._tx_loop, name="flx10-tx", daemon=True)
         tx_thread.start()
 
         mon_thread = None
-        if self.monitor:
+        if self.monitor and not self.quiet:
             mon_thread = threading.Thread(target=self._monitor_loop, name="monitor", daemon=True)
             mon_thread.start()
 
@@ -313,21 +420,23 @@ class ArtNetFLX10Bridge:
                     )
                     try:
                         self._sock.sendto(reply, addr)
-                        self._poll_replies += 1
+                        with self._lock:
+                            self._poll_replies += 1
                     except OSError:
                         pass
                 elif opcode == OP_DMX:
                     if not self.any_universe and info["port_address"] != self.port_address:
                         continue
                     dmx_payload = info["dmx"]
+                    now = time.monotonic()
                     with self._lock:
                         self._universe[: len(dmx_payload)] = dmx_payload
                         if len(dmx_payload) < 512:
                             self._universe[len(dmx_payload) :] = bytes(512 - len(dmx_payload))
                         self._dirty.set()
-                    self._rx_packets += 1
-                    self._last_rx_time = time.monotonic()
-                    self._last_source = f"{addr[0]}:{addr[1]}"
+                        self._rx_packets += 1
+                        self._last_rx_time = now
+                        self._last_source = f"{addr[0]}:{addr[1]}"
         finally:
             self._stop.set()
             if self._sock is not None:
@@ -335,10 +444,12 @@ class ArtNetFLX10Bridge:
                     self._sock.close()
                 except OSError:
                     pass
+                self._sock = None
             tx_thread.join(timeout=2.0)
             if mon_thread is not None:
                 mon_thread.join(timeout=1.5)
-                print("", flush=True)
+                if not self.quiet:
+                    print("", flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:

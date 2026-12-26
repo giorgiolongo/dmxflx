@@ -29,4 +29,6 @@ jobs:
       - name: Verify CLI entrypoints
         run: |
           python -W error -m dmxflx --help
+          python -W error -m dmxflx.tray --help
+          python -W error -m dmxflx.install --help
           python -W error -m dmxflx.driver --set 1=0xAA 2=0x55 3=0xFF --dump

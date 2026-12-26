@@ -39,6 +39,10 @@ hidapi = ["hidapi>=0.14.0"]
 dmxflx-bridge = "dmxflx.bridge:main"
 dmxflx-send = "dmxflx.driver:main"
 dmxflx-inspect = "dmxflx.inspect_usb:main"
+dmxflx-install = "dmxflx.install:main"
+
+[project.gui-scripts]
+dmxflx-tray = "dmxflx.tray:main"
 
 [tool.setuptools.packages.find]
 include = ["dmxflx*"]

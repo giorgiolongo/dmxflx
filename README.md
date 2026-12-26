@@ -7,9 +7,9 @@
 
 **Art-Net (UDP 6454) → AlphaTheta DDJ-FLX10 USB HID DMX512 Bridge**
 
-Drive the built-in 3-pin XLR **DMX OUT** port on the **AlphaTheta / Pioneer DJ DDJ-FLX10** directly from **QLC+ 5**, **QLC+ 4**, **TouchDesigner**, **Resolume**, or any Art-Net lighting controller — **without opening rekordbox**.
+Drive the built-in 3-pin XLR **DMX OUT** port on the **AlphaTheta / Pioneer DJ DDJ-FLX10** directly from **QLC+ 5**, **QLC+ 4**, **TouchDesigner**, **Resolume**, or any Art-Net lighting controller — **without opening rekordbox** and **without keeping a terminal open**.
 
-> **Zero external dependencies on both macOS and Windows** (uses native macOS IOKit and native Windows Win32 HID via `ctypes` — no `sudo`, no SIP changes, no third-party USB drivers required).
+> **Zero external dependencies on both macOS and Windows** (native macOS Menu Bar app + native Windows System Tray app, both using OS APIs via `ctypes` — no `sudo`, no SIP changes, no third-party USB drivers required).
 
 ---
 
@@ -19,7 +19,7 @@ Drive the built-in 3-pin XLR **DMX OUT** port on the **AlphaTheta / Pioneer DJ D
 QLC+ 5 / TouchDesigner / Resolume
         │  Art-Net (UDP 6454: OpDmx 0x5000 + OpPoll 0x2000)
         ▼
-  dmxflx Art-Net Bridge
+  dmxflx Menu Bar / System Tray Bridge
         │  5 × 128-byte USB HID Output Reports (40 Hz)
         ▼
 AlphaTheta DDJ-FLX10 (VID 0x2B73, PID 0x0041, HID IF 5 / EP 0x05 OUT)
@@ -30,79 +30,84 @@ AlphaTheta DDJ-FLX10 (VID 0x2B73, PID 0x0041, HID IF 5 / EP 0x05 OUT)
 
 ---
 
-## Platform Support
+## Menu Bar (macOS) & System Tray (Windows)
 
-| OS | Default Backend | External Dependencies | Notes |
-|---|---|---|---|
-| **macOS** (Apple Silicon & Intel) | `iokit` | **None** | Uses native `IOKit.framework`; works with SIP enabled, no `sudo`. |
-| **Windows** (10 / 11, x64 & x86) | `win32` | **None** | Uses native `setupapi.dll` + `hid.dll` + `kernel32.dll` (`WriteFile`) over Windows' inbox `hidusb.sys` driver. |
-| **Linux** | `hidapi` | `pip install '.[hidapi]'` | Add a udev rule for `2b73:0041` for non-root access (see below). |
+Run `dmxflx` completely in the background with **no Terminal / Console window** and an instant live status indicator:
 
-You can override the backend on any OS with `--backend {auto,iokit,win32,hidapi}`.
+- **🟢 Green (`🟢 DMX` on macOS / green dot in Windows tray):** DDJ-FLX10 connected **and** receiving Art-Net DMX traffic.
+- **🟡 Yellow (`🟡 DMX` on macOS / amber dot in Windows tray):** DDJ-FLX10 connected and ready, waiting for QLC+ / TouchDesigner.
+- **🔴 Red (`🔴 DMX` on macOS / red dot in Windows tray):** DDJ-FLX10 not detected (auto-reconnecting in the background).
 
----
-
-## Features
-
-- **Zero dependencies on macOS & Windows** — pure Python stdlib + `ctypes`.
-- **Art-Net auto-discovery** — answers `OpPoll` (`0x2000`) with a valid 239-byte `ArtPollReply` (`0x2100`) advertising `DDJ-FLX10 DMX`.
-- **Full 512-channel DMX512 universe** — steady refresh loop (default `40 Hz`, configurable `1–44 Hz`).
-- **Auto-reconnect** — recovers cleanly if the DDJ-FLX10 is unplugged and reconnected.
-- **Safety blackout on exit** — sends an all-zero DMX frame on `Ctrl+C` / `SIGTERM` (configurable).
-- **Standalone CLI tester** — set individual DMX channels from the terminal for quick hardware checks.
+Click the icon to see live **FPS**, **Art-Net pkt/s**, **active DMX channels**, switch between **Local (`127.0.0.1`)** and **Network (`0.0.0.0`)**, toggle **Any Universe / Universe 0**, trigger an instant **Blackout**, or **Quit**. Preferences are saved automatically.
 
 ---
 
-## Quick Start
+## One-Step Setup (No Terminal Needed Afterwards)
 
-Make sure **rekordbox is completely closed** (so it doesn't compete for DMX output on the HID interface).
+Make sure **rekordbox is completely closed** before using DMX.
 
-### Run directly from source (zero install on macOS & Windows)
+### macOS (Menu Bar App + Optional Auto-Start at Login)
 
-**macOS:**
+Install `~/Applications/DMXFLX.app` (native `LSUIElement` menu bar app — no Dock icon, no Terminal window) and launch it immediately:
+
 ```bash
 git clone https://github.com/giorgiolongo/dmxflx.git
 cd dmxflx
-python3 -m dmxflx --bind 127.0.0.1 --any-universe --monitor
+python3 -m dmxflx.install --autostart --launch
 ```
 
-**Windows (PowerShell / Command Prompt):**
+Or simply double-click `scripts/install_macos.command`.
+- Afterwards, launch **`DMXFLX`** anytime from **Spotlight** or `~/Applications/DMXFLX.app` (or let it start automatically at login).
+- To uninstall app + auto-start: `python3 -m dmxflx.install --uninstall`.
+
+### Windows (System Tray App + Optional Auto-Start at Login)
+
+Runs console-less via Windows' built-in `pythonw.exe` / `pyw.exe` — zero terminal window, zero external packages:
+
 ```powershell
 git clone https://github.com/giorgiolongo/dmxflx.git
 cd dmxflx
-py -m dmxflx --bind 127.0.0.1 --any-universe --monitor
+.\scripts\install_windows.ps1 -Autostart -Desktop -Launch
 ```
 
-### Or install as CLI commands
-
-```bash
-# macOS / Windows (zero dependencies)
-pip install .
-
-# Linux (includes hidapi)
-pip install '.[hidapi]'
-```
-
-Installed commands:
-- `dmxflx-bridge` — start the Art-Net (UDP 6454) → FLX10 DMX bridge
-- `dmxflx-send` — send manual DMX channel values for quick testing
-- `dmxflx-inspect` — inspect DDJ-FLX10 USB descriptors via `libusb`
+Or double-click **`dmxflx_tray.pyw`** directly to launch in the bottom-right system tray immediately.
+- Installs a **Start Menu** shortcut (`DMXFLX`), optional **Desktop** shortcut, and optional **Startup** auto-launch.
+- If you install via `pip install .`, you also get a native console-less **`dmxflx-tray.exe`** command.
+- To uninstall shortcuts + auto-start: `.\scripts\install_windows.ps1 -Uninstall`.
 
 ---
 
-## Usage
+## Platform Support
 
-### 1. Art-Net Bridge
+| OS | Default HID Backend | Tray / Menu Bar | External Dependencies |
+|---|---|---|---|
+| **macOS** (Apple Silicon & Intel) | `iokit` | Native top Menu Bar (`NSStatusBar`) | **None** |
+| **Windows** (10 / 11, x64 & x86) | `win32` | Native bottom-right Tray (`Shell_NotifyIconW`) | **None** |
+| **Linux** | `hidapi` | CLI mode | `pip install '.[hidapi]'` |
+
+---
+
+## CLI Usage (Optional)
+
+You can also run everything directly from the terminal:
 
 ```bash
-# Recommended when QLC+ / TouchDesigner runs on the SAME machine (loopback):
+# Menu bar / tray mode directly
+python3 -m dmxflx.tray
+
+# CLI bridge with live terminal monitor (same-machine loopback)
 python3 -m dmxflx --bind 127.0.0.1 --any-universe --monitor
 
-# Listen on all interfaces (e.g. receiving Art-Net from another computer on LAN):
+# CLI bridge listening on all LAN interfaces
 python3 -m dmxflx --bind 0.0.0.0 --universe 0 --monitor
 
-# Dry-run without hardware connected:
-python3 -m dmxflx --dry-run --monitor
+# Standalone channel tester (hold Ch 1=255, Ch 2=128 until Ctrl+C, then blackout)
+python3 -m dmxflx.driver --set 1=255 2=128 --hold --blackout-on-exit
+```
+
+Or install all commands (`dmxflx-tray`, `dmxflx-bridge`, `dmxflx-send`, `dmxflx-install`, `dmxflx-inspect`):
+```bash
+pip install .
 ```
 
 <details>
@@ -110,10 +115,10 @@ python3 -m dmxflx --dry-run --monitor
 
 | Flag | Default | Description |
 |---|---|---|
-| `--bind IP` | `0.0.0.0` | UDP bind address (use `127.0.0.1` for local same-machine routing) |
+| `--bind IP` | `0.0.0.0` | UDP bind address (`127.0.0.1` recommended for local same-machine routing; default in tray mode) |
 | `--port PORT` | `6454` | Art-Net UDP port |
 | `--universe N` | `0` | 15-bit Art-Net Port-Address to forward (`Net << 8 \| SubNet << 4 \| Uni`) |
-| `--any-universe` | off | Forward `OpDmx` packets from any universe |
+| `--any-universe` | off | Forward `OpDmx` packets from any universe (default in tray mode) |
 | `--fps RATE` | `40.0` | DMX refresh rate in Hz (`1`–`44`) |
 | `--no-blackout-on-exit` | off | Skip sending all-zero DMX frame on exit |
 | `--backend {auto,iokit,win32,hidapi}` | `auto` | USB HID transport backend |
@@ -122,46 +127,30 @@ python3 -m dmxflx --dry-run --monitor
 
 </details>
 
-### 2. Standalone Channel Tester
-
-```bash
-# Hold Ch 1 = 255, Ch 2 = 128 until Ctrl+C, then send blackout
-python3 -m dmxflx.driver --set 1=255 2=128 --hold --blackout-on-exit
-
-# Inspect the 5 raw 128-byte HID reports offline (no hardware required)
-python3 -m dmxflx.driver --set 1=0xAA 2=0x55 3=0xFF --dump
-```
-
-*(On Windows, replace `python3` with `py` or `python`.)*
-
 ---
 
 ## Software Setup Guides
 
 ### QLC+ 5 (macOS & Windows — same machine)
 
-> **Why `--bind 127.0.0.1` matters:** QLC+ 5 also binds wildcard `*:6454`. Binding `dmxflx` explicitly to `127.0.0.1` ensures the OS delivers local unicast Art-Net packets to `dmxflx` instead of looping them back into QLC+ 5.
+> **Why `127.0.0.1` matters:** QLC+ 5 also binds wildcard `*:6454`. Binding `dmxflx` explicitly to `127.0.0.1` (the default in tray mode) ensures the OS delivers local unicast Art-Net packets to `dmxflx` instead of looping them back into QLC+ 5.
 
-1. **Start the bridge first:**
-   ```bash
-   python3 -m dmxflx --bind 127.0.0.1 --any-universe --monitor
-   ```
-   *(On Windows: `py -m dmxflx --bind 127.0.0.1 --any-universe --monitor`)*
+1. Make sure **DMXFLX** is running in your menu bar / system tray (showing **🟡** or **🟢**).
 2. In **QLC+ 5**, open the **Inputs / Outputs** view (connector/cable icon in the top bar).
 3. In the right-hand plugin panel, expand **ArtNet** and locate the **`127.0.0.1`** interface.
 4. **Drag** the **ArtNet `127.0.0.1`** line onto the right (**Output**) side of the **Universe 1** block so a connection wire appears.
 5. Click the **gear icon** on the connected ArtNet output line and set:
-   - **Output IP address:** `127.0.0.1` *(important: avoid `127.255.255.255` broadcast on loopback, especially on macOS)*
+   - **Output IP address:** `127.0.0.1` *(avoid `127.255.255.255` broadcast on loopback, especially on macOS)*
    - **ArtNet Universe:** `0`
    - **Transmission Mode:** `Full`
-6. Open **Simple Desk** (or **Fixtures**) and move a fader — the bridge terminal should immediately show `ArtNet RX: 40 pkt/s` and active channel values (`Ch: 1:255 ...`).
+6. Open **Simple Desk** (or **Fixtures**) and move a fader — the menu bar / tray icon immediately turns **🟢 Green** and your DMX fixture responds.
 
-*(Tip: if your firewall or OS blocks loopback Art-Net, bind both QLC+ 5 and `dmxflx` to your machine's local LAN/Wi-Fi IP instead, e.g. `--bind 192.168.x.x` and Output IP `192.168.x.x`.)*
+*(Tip: if your firewall blocks loopback Art-Net, switch `dmxflx` to **Network (`0.0.0.0`)** from the tray menu and use your machine's LAN IP in QLC+ 5.)*
 
 ### QLC+ 4
 1. Open **Inputs/Outputs** → select **Universe 1**.
 2. Check **Output** on **ArtNet (`127.0.0.1`)**.
-3. Open the ArtNet plugin settings (wrench icon), set **Output IP** to `127.0.0.1`, **ArtNet Universe** to `0`, and **Transmission Mode** to `Full`.
+3. Open ArtNet plugin settings (wrench icon): set **Output IP** to `127.0.0.1`, **ArtNet Universe** to `0`, and **Transmission Mode** to `Full`.
 
 ### TouchDesigner
 1. Drop a **DMX Out CHOP**.
@@ -173,7 +162,7 @@ Create `/etc/udev/rules.d/99-ddj-flx10.rules`:
 ```udev
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2b73", ATTRS{idProduct}=="0041", MODE="0666"
 ```
-Then reload rules with `sudo udevadm control --reload-rules && sudo udevadm trigger`.
+Then reload with `sudo udevadm control --reload-rules && sudo udevadm trigger`.
 
 ---
 
@@ -200,7 +189,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the complete USB descriptor map, HI
 ## Development & Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -W error -m unittest discover -s tests -v
 ```
 
 ---
